@@ -1,8 +1,8 @@
 # VibeRaven PR check. Commit this file to the default branch.
-# Only the trusted workflow runs on the host. Never check out PR code here.
+# Use pull_request with a read-only comparison job. Forks get the run summary.
 name: VibeRaven data comparison
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, ready_for_review, edited]
 permissions: {}
 concurrency:
@@ -271,7 +271,7 @@ jobs:
 
   comment:
     needs: compare
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
