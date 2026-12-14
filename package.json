@@ -1,0 +1,8 @@
+{
+  "name": "workshop-seats",
+  "private": true,
+  "dependencies": {
+    "@supabase/supabase-js": "2.119.2",
+    "stripe": "14.25.0"
+  }
+}

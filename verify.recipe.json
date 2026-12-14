@@ -1,0 +1,30 @@
+{
+  "entry": "src/adjust.ts",
+  "rows": {
+    "host_credits": []
+  },
+  "observation": "write",
+  "mount": {
+    "inject": {
+      "./client": {
+        "db": {
+          "kind": "client"
+        }
+      }
+    },
+    "presentation": [],
+    "export": "adjust",
+    "hook": false,
+    "clock": "2026-01-01T00:00:00Z"
+  },
+  "actions": [
+    {
+      "call": "adjust",
+      "args": [
+        "cs_demo",
+        1800
+      ],
+      "minimumCalls": 1
+    }
+  ]
+}

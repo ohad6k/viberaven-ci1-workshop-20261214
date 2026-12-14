@@ -1,0 +1,317 @@
+# VibeRaven PR check. Commit this file to the default branch.
+# Only the trusted workflow runs on the host. Never check out PR code here.
+name: VibeRaven data comparison
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+permissions: {}
+concurrency:
+  group: viberaven-data-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      report: ${{ steps.run.outputs.report }}
+    env:
+      BASE: ${{ github.event.pull_request.base.sha }}
+      HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Fetch just the two commits as Git objects
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git init --bare -q inputs.git
+          git -C inputs.git -c credential.helper='!gh auth git-credential' fetch --quiet --no-tags --depth=1 \
+            "https://github.com/$GITHUB_REPOSITORY.git" "$BASE" "$HEAD"
+      - name: Compare disposable databases
+        id: run
+        run: |
+          node <<'COMPARE'
+          const { execFileSync, spawnSync } = require('node:child_process');
+          const { appendFileSync } = require('node:fs');
+          const { BASE, HEAD } = process.env;
+          const maxBuffer = 16 * 1024 * 1024;
+          const git = (...args) => execFileSync('git', ['-C', 'inputs.git', ...args], { encoding: 'utf8', maxBuffer });
+          const files = sha => git('ls-tree', '-rz', '--name-only', sha).split('\0').filter(Boolean);
+
+          function plan(changed, inventory, patch) {
+            const migrations = /^(?:supabase\/)?migrations\/.*\.sql$/i;
+            const recipe = /(?:^|\/)(?:verify\.recipe|viberaven\.verify|verify[-.][\w-]+\.recipe)\.json$|^\.viberaven\/verify(?:\/[^/]+)?\.json$/i;
+            const source = changed.filter(f => /\.(?:[cm]?[jt]sx?|sql|prisma)$/i.test(f)
+              && !/(?:^|\/)(?:docs|tests?|__tests__|fixtures)\/|\.(?:spec|test)\./i.test(f));
+            const relevant = source.length || changed.some(f => recipe.test(f) || /(?:viberaven\.race|\.viberaven\/replay)\.json$/.test(f));
+            if (!relevant) return {};
+            const hooks = new Set();
+            const risks = new Set();
+            let truncated = false;
+            for (const file of source.slice(0, 120)) {
+              const delta = patch(file);
+              if (delta == null) truncated = true;
+              const text = file + '\n' + (delta ?? '');
+              if (!file.endsWith('.sql') && /webhooks?|constructEvent|stripe-signature|checkout\.session\.|invoice\.paid|customer\.subscription\./i.test(text)) {
+                hooks.add(file);
+              }
+              if (/amount|balance|credits?|payout|payment|refund|transfer|debit|wallet|withdraw|price|money|inventory|stock|capacity|seats?|reserv|book(ing)?|quota|redeem|coupon|limit|claim|slots?|tickets?|count\s*\(|advisory.*lock|for update/i.test(text)) {
+                risks.add(file);
+              }
+            }
+            const recipes = inventory.filter(f => recipe.test(f));
+            const spec = inventory.includes('viberaven.race.json');
+            const replay = hooks.size > 0 || changed.includes('.viberaven/replay.json');
+            const race = risks.size > 0;
+            const load = race || replay || spec || recipes.length || source.some(f => migrations.test(f));
+            return { load, risks, hooks, race, replay, spec, recipes, truncated: truncated || source.length > 120 };
+          }
+
+          // The image contains only pinned tools, never dependencies or scripts from the PR.
+          const image = `FROM node:24.12.0-bookworm
+          WORKDIR /engine
+          RUN npm install --no-fund --no-audit --package-lock=false \\
+              @viberaven/cli@1.22.0 pglite-0-6@npm:@electric-sql/pglite@0.6.0 \\
+              stripe@14.25.0 @supabase/supabase-js@2.119.2 zod@3.25.76 esbuild@0.25.12 \\
+              embedded-postgres@19.0.0-beta.20 raw-body@2.5.3 body-parser@2.4.0 \\
+              express@4.22.3 hono@4.13.22 light-my-request@6.8.1 react@18.3.1 react-test-renderer@18.3.1
+          USER node`;
+
+          // Fresh scratch space per command. Neither GitHub credentials nor the host workspace enter the container.
+          const execute = `
+            cd /tmp
+            mkdir app && cd app
+            git init -q
+            echo /inputs/objects > .git/objects/info/alternates
+            git read-tree --reset -u "$1"
+            shift
+            ln -sT /engine/node_modules node_modules
+            exec node /engine/node_modules/@viberaven/cli/dist/cli.js "$@" --json
+          `;
+          const failure = problem => ({ problem });
+          function run(sha, ...args) {
+            const res = spawnSync('docker', ['run', '--rm', '--network=none', '--read-only', '--cap-drop=ALL',
+              '--security-opt=no-new-privileges', '--pids-limit=256', '--memory=4g', '--cpus=2',
+              '--tmpfs=/tmp:rw,exec,nosuid,nodev,size=2g', '-e', 'HOME=/tmp',
+              '-v', process.cwd() + '/inputs.git:/inputs:ro', 'vr-compare', 'sh', '-ec', execute, 'vr', sha, ...args],
+              { encoding: 'utf8', timeout: 150000, maxBuffer });
+            if (res.error?.code === 'ETIMEDOUT') return failure('time limit reached');
+            if (![0, 1, 2].includes(res.status)) return failure('sandbox did not finish');
+            try {
+              const data = JSON.parse(res.stdout);
+              if (data.exitCode === res.status) return data;
+            } catch {}
+            return failure('no valid CLI receipt');
+          }
+
+          // Construct cells from measured fields. Never forward raw errors, source, row strings or CLI summaries.
+          const label = value => typeof value === 'string' && /^[a-zA-Z0-9_./-]{1,90}$/.test(value)
+            && !/(?:token|secret|password|key_|sk_|ghp_|github_pat_|[a-z0-9]{32})/i.test(value) ? '`' + value + '`' : 'redacted';
+          const count = n => Number.isSafeInteger(n) && n >= 0;
+          const ok = text => ({ state: 'ok', text });
+          const broken = text => ({ state: 'broken', text });
+          const gap = text => ({ state: 'gap', text: 'Incomplete: ' + text });
+          function reason(data, fallback) {
+            if (data.problem) return data.problem;
+            const code = data.error?.code ?? data.code ?? data.reason;
+            if (/missing|dependenc|module|not installed/i.test(String(code) + data.controlReason)) return 'missing dependency or input';
+            return /^[a-z_]{3,45}$/.test(code) ? label(code) : fallback;
+          }
+
+          function migrations(data, paths) {
+            if (!paths.length) return gap('no migration SQL');
+            if (data.status !== 'loaded' || data.exitCode !== 0 || data.loads !== true) return gap(reason(data, 'migration load failed'));
+            const loaded = data.migrations?.length;
+            if (!count(loaded) || loaded !== paths.length) return gap('not all migration files loaded');
+            return ok(loaded + ' loaded');
+          }
+
+          function races(data, risks) {
+            const out = new Map();
+            for (const c of data.race?.candidates ?? []) {
+              if (!risks.has(c.file) && !risks.has(c.entry?.file)) continue;
+              const key = 'Race · ' + label(c.function) + ' / ' + label(c.model);
+              const rows = /: (\d{1,8}) rows observed, serial orders give (\d{1,8})$/.exec(c.invariant);
+              let result = gap(reason(c, 'candidate did not execute'));
+              if (c.verdict === 'proven_race' && data.exitCode === 1) {
+                result = broken(rows ? rows[1] + ' rows vs ' + rows[2] + ' serially' : 'concurrent result differs from serial orders');
+              } else if (c.verdict === 'no_race_found' && count(c.interleavings) && c.interleavings > 0) {
+                const seen = c.interleavings + ' orders, no race observed';
+                result = c.exhaustive === true ? ok(seen) : gap(seen + ' (bounded)');
+              }
+              out.set(key, out.has(key) ? gap('multiple candidates with this name') : result);
+            }
+            if (!out.size) out.set('Race', gap(reason(data, 'no supported changed candidate')));
+            return out;
+          }
+
+          const sequences = {
+            dup_checkout: 'duplicate checkout', conc_checkout: 'concurrent checkout',
+            dup_invoice: 'duplicate invoice', conc_invoice: 'concurrent invoice',
+            dup_updated: 'duplicate subscription update', conc_updated: 'concurrent update',
+            ooo_updated: 'update after deletion', ooo_invoice: 'invoice after deletion',
+          };
+          function replayDiff(diff) {
+            const row = diff?.finalState?.find(r => r.added?.length || r.removed?.length);
+            if (row) {
+              const amount = row.added[0]?.amount;
+              return label(row.table) + ' +' + row.added.length + ' / -' + row.removed.length + ' rows'
+                + (row.added.length === 1 && count(amount) && amount < 1e9 ? ', amount ' + amount : '');
+            }
+            const effect = Object.values(diff?.sideEffects ?? {}).find(e => count(e.baseline) && count(e.replayed));
+            return effect ? 'effects ' + effect.baseline + ' to ' + effect.replayed : 'replay differed';
+          }
+          function stripe(data, hooks) {
+            const out = new Map();
+            const reports = (data.handlers ?? []).filter(h => hooks.size === 0 || hooks.has(h.handler));
+            for (const h of reports) {
+              const prefix = 'Stripe · ' + (hooks.size === 1 ? '' : label(h.handler) + ' · ');
+              const cells = h.cells.filter(c => c.verdict !== 'N/A' && Object.hasOwn(sequences, c.sequence));
+              if (!cells.length) out.set(prefix + 'replay', gap('no applicable sequences'));
+              for (const c of cells) {
+                const key = prefix + sequences[c.sequence];
+                const diff = h.breaks?.find(b => b.sequence === c.sequence);
+                let result = gap(reason(h, 'unclear sequence or failed control'));
+                if (h.control === 'OK' && c.verdict === 'BREAK' && diff && data.exitCode === 1) result = broken(replayDiff(diff));
+                if (h.control === 'OK' && c.verdict === 'OK' && [0, 1].includes(data.exitCode)) result = ok('no replay difference');
+                out.set(key, result);
+              }
+            }
+            if (!reports.length) out.set('Stripe replay', gap(reason(data, 'no matching handler')));
+            else if (data.schemaStatus !== 'complete' || data.skippedStatements) out.set('Stripe schema', gap('partial schema load'));
+            return out;
+          }
+
+          function verify(data) {
+            if (data.verdict === 'MATCH' && data.exitCode === 0) return [ok('recipe ran'), ok('nothing differed')];
+            const diff = data.firstDifference;
+            if (data.verdict !== 'DIFFERENCE' || data.exitCode !== 1 || !diff) {
+              const issue = gap(reason(data, 'recipe could not be compared'));
+              return [issue, issue];
+            }
+            const table = diff.tables?.[0];
+            const field = table?.fields?.[0];
+            const describe = side => {
+              if (!table) return 'response at step ' + diff.step;
+              const value = table.values?.[field]?.[side];
+              const number = value?.length === 1 && /^-?\d{1,9}$/.test(value[0]) ? ' = ' + value[0] : '';
+              return label(table.table) + (field ? '.' + label(field) + number : '')
+                + (count(table.rows?.[side]) ? ' (' + table.rows[side] + ' rows)' : '');
+            };
+            return [ok(describe('base')), { state: 'diff', text: describe('head') + ' differs' }];
+          }
+
+          function compare(plan, trees, invoke) {
+            const pairs = [];
+            const sides = [BASE, HEAD];
+            const pair = (title, cells) => pairs.push([title, ...cells]);
+            function merge([a, b]) {
+              for (const key of new Set([...a.keys(), ...b.keys()])) {
+                pair(key, [a.get(key) ?? gap('no matching result'), b.get(key) ?? gap('no matching result')]);
+              }
+            }
+            if (plan.truncated) pair('Scope', [gap('diff limit'), gap('diff limit')]);
+            if (!plan.load) return pairs;
+            pair('Migrations', sides.map((sha, i) => {
+              const paths = trees[i].filter(f => /^(?:supabase\/)?migrations\/.*\.sql$/i.test(f));
+              return migrations(paths.length ? invoke(sha, 'race', '--load-only', '--migration-order', 'supabase') : {}, paths);
+            }));
+            if (plan.race) merge(sides.map(sha => races(invoke(sha, 'check', '--race', '--race-budget', '45', '--race-top', '20'), plan.risks)));
+            if (plan.spec) pair('Race spec', sides.map(sha => {
+              const d = invoke(sha, 'race', '--spec', 'viberaven.race.json');
+              if (d.exitCode === 1 && d.broken > 0) return broken(d.broken + ' broken orders');
+              return d.complete && d.tested > 0 && d.exitCode === 0 ? ok(d.tested + ' orders held') : gap(reason(d, 'spec did not finish'));
+            }));
+            if (plan.replay) merge(sides.map(sha => stripe(invoke(sha, 'check', '--replay'), plan.hooks)));
+            for (const path of plan.recipes.slice(0, 3)) {
+              const from = trees[0].includes(path) ? BASE : HEAD;
+              pair('Verify · ' + label(path), verify(invoke(from, 'verify', '--base', BASE, '--head', HEAD, '--recipe', path)));
+            }
+            if (plan.recipes.length > 3) pair('Verify', [gap('three recipe limit'), gap('three recipe limit')]);
+            return pairs;
+          }
+
+          function render(pairs) {
+            if (!pairs.length) return '### VibeRaven · Nothing to check\n\nNo supported data paths changed.';
+            const short = pairs.length > 12;
+            const incomplete = short || pairs.some(([, a, b]) => [a, b].some(c => c.state === 'gap'));
+            const regression = pairs.some(([, a, b]) => a.state === 'ok' && b.state === 'broken');
+            const fixed = pairs.some(([, a, b]) => a.state === 'broken' && b.state === 'ok');
+            const headline = regression ? 'Regression observed' : pairs.some(([, , b]) => b.state === 'broken') ? 'Break observed'
+              : fixed ? 'Fix observed' : pairs.some(([, , b]) => b.state === 'diff') ? 'Difference observed'
+              : incomplete ? 'Incomplete' : 'No break observed';
+            const lines = ['### VibeRaven · ' + headline + (incomplete && headline !== 'Incomplete' ? ' · incomplete' : ''),
+              '', '| Check | Base | Head |', '| --- | --- | --- |'];
+            for (const [name, a, b] of pairs.slice(0, 12)) {
+              const tag = a.state === 'broken' && b.state === 'ok' ? '**Fixed** · ' : b.state === 'broken' ? '**Break** · ' : '';
+              lines.push('| ' + name + ' | ' + a.text + ' | ' + tag + b.text + ' |');
+            }
+            if (short) lines.push('', (pairs.length - 12) + ' more results omitted.');
+            lines.push('', 'Local simulation only. Race compares concurrent and serial orders. Stripe compares replay with one delivery.');
+            return lines.join('\n');
+          }
+
+          function main() {
+            const changed = git('diff', '--name-only', '-z', '--no-renames', BASE, HEAD).split('\0').filter(Boolean);
+            const trees = [files(BASE), files(HEAD)];
+            const scope = plan(changed, [...new Set(trees.flat())], file => {
+              try {
+                const patch = git('--literal-pathspecs', 'diff', '-U0', '--no-renames', BASE, HEAD, '--', file);
+                return patch.split('\n').filter(l => /^[+-][^+-]/.test(l)).join('\n');
+              } catch { return null; }
+            });
+            if (scope.load) execFileSync('docker', ['build', '--quiet', '-t', 'vr-compare', '-'], { input: image, timeout: 240000 });
+            const report = render(compare(scope, trees, run));
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, report + '\n');
+            appendFileSync(process.env.GITHUB_OUTPUT, 'report=' + Buffer.from(report).toString('base64') + '\n');
+          }
+          main();
+          COMPARE
+
+  comment:
+    needs: compare
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Update the current PR only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT: ${{ needs.compare.outputs.report }}
+        run: |
+          node <<'PUBLISH'
+          const { readFileSync } = require('node:fs');
+          const { GITHUB_EVENT_PATH, GITHUB_API_URL, GITHUB_REPOSITORY, GH_TOKEN, REPORT, GITHUB_RUN_ID } = process.env;
+          const { pull_request: event } = JSON.parse(readFileSync(GITHUB_EVENT_PATH));
+          async function api(path, method = 'GET', body) {
+            const response = await fetch(GITHUB_API_URL + '/repos/' + GITHUB_REPOSITORY + path, {
+              method, redirect: 'error', headers: { Authorization: 'Bearer ' + GH_TOKEN, 'Content-Type': 'application/json' },
+              body: body && JSON.stringify({ body }),
+            });
+            if (!response.ok) throw new Error('GitHub comment API returned ' + response.status);
+            return response.json();
+          }
+          async function publish() {
+            const marker = '<!-- viberaven:pr-data:v1 -->';
+            const path = '/issues/' + event.number + '/comments';
+            let prior;
+            for (let page = 1; ; page++) {
+              const comments = await api(path + '?per_page=100&page=' + page);
+              prior = comments.find(c => c.user?.login === 'github-actions[bot]' && c.body?.startsWith(marker));
+              if (prior || comments.length < 100) break;
+            }
+            const current = await api('/pulls/' + event.number);
+            if (current.state !== 'open' || current.base.sha !== event.base.sha || current.head.sha !== event.head.sha) return;
+            const result = REPORT ? Buffer.from(REPORT, 'base64').toString() :
+              '### VibeRaven · Incomplete\n\nThe runner did not return a comparison. See the workflow log.';
+            const link = 'https://github.com/' + GITHUB_REPOSITORY + '/actions/runs/' + GITHUB_RUN_ID;
+            const body = [marker, result, '', 'Base `' + event.base.sha.slice(0, 8) + '` → head `' +
+              event.head.sha.slice(0, 8) + '` · [Run details](' + link + ')'].join('\n');
+            if (prior) await api('/issues/comments/' + prior.id, 'PATCH', body);
+            else await api(path, 'POST', body);
+          }
+          publish().catch(error => { console.error(error.message); process.exitCode = 1; });
+          PUBLISH
