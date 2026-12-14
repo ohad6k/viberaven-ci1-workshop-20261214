@@ -19,6 +19,7 @@ declare
   uid uuid := auth.uid();
   used integer;
 begin
+  perform pg_advisory_xact_lock(hashtext(uid::text || p_workshop));
   select count(*) into used from public.bookings where user_id = uid and workshop = p_workshop;
   if used >= 3 then
     return jsonb_build_object('allowed', false);
