@@ -9,9 +9,6 @@ export async function POST(req: Request) {
     await req.text(), req.headers.get('stripe-signature')!, process.env.STRIPE_WEBHOOK_SECRET!
   );
   if (event.type === 'checkout.session.completed') {
-    const claim = await db.from('receipts').insert({ id: event.id });
-    if (claim.error?.code === '23505') return new Response('duplicate');
-    if (claim.error) throw claim.error;
     const { error } = await db.from('host_credits').insert({ checkout_id: event.data.object.id, amount: 1800 });
     if (error) throw error;
   }
