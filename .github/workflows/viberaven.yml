@@ -41,7 +41,7 @@ jobs:
 
           function plan(changed, inventory, patch) {
             const migrations = /^(?:supabase\/)?migrations\/.*\.sql$/i;
-            const recipe = /(?:^|\/)(?:verify\.recipe|viberaven\.verify|verify[-.][\w-]+\.recipe)\.json$|^\.viberaven\/verify(?:\/[^/]+)?\.json$/i;
+            const recipe = /(?:^|\/)(?:verify\.recipe|viberaven\.verify|[\w.-]+\.recipe)\.json$|^\.viberaven\/verify(?:\/[^/]+)?\.json$/i;
             const source = changed.filter(f => /\.(?:[cm]?[jt]sx?|sql|prisma)$/i.test(f)
               && !/(?:^|\/)(?:docs|tests?|__tests__|fixtures)\/|\.(?:spec|test)\./i.test(f));
             const relevant = source.length || changed.some(f => recipe.test(f) || /(?:viberaven\.race|\.viberaven\/replay)\.json$/.test(f));
@@ -53,10 +53,10 @@ jobs:
               const delta = patch(file);
               if (delta == null) truncated = true;
               const text = file + '\n' + (delta ?? '');
-              if (!file.endsWith('.sql') && /webhooks?|constructEvent|stripe-signature|checkout\.session\.|invoice\.paid|customer\.subscription\./i.test(text)) {
+              if (!/\.sql$/i.test(file) && /webhooks?|stripe[\/_-].*route\.|stripe.*event|constructEvent|stripe-signature|checkout\.session\.|invoice\.paid|customer\.subscription\./i.test(text)) {
                 hooks.add(file);
               }
-              if (/amount|balance|credits?|payout|payment|refund|transfer|debit|wallet|withdraw|price|money|inventory|stock|capacity|seats?|reserv|book(ing)?|quota|redeem|coupon|limit|claim|slots?|tickets?|count\s*\(|advisory.*lock|for update/i.test(text)) {
+              if (/amount|balance|credits?|payout|payment|refund|transfer|debit|wallet|withdraw|price|money|inventory|stock|capacity|seats?|reserv|booking|quota|redeem|coupon|limit|claim|slots?|tickets?|count\s*\(|advisory.*lock|for update/i.test(text)) {
                 risks.add(file);
               }
             }
@@ -100,7 +100,7 @@ jobs:
             if (![0, 1, 2].includes(res.status)) return failure('sandbox did not finish');
             try {
               const data = JSON.parse(res.stdout);
-              if (data.exitCode === res.status) return data;
+              if (data.exitCode === res.status && data.command === (args[0] === 'verify' ? 'verify --base --head' : args[0])) return data;
             } catch {}
             return failure('no valid CLI receipt');
           }
@@ -116,11 +116,15 @@ jobs:
             if (data.problem) return data.problem;
             const code = data.error?.code ?? data.code ?? data.reason;
             if (/missing|dependenc|module|not installed/i.test(String(code) + data.controlReason)) return 'missing dependency or input';
-            return /^[a-z_]{3,45}$/.test(code) ? label(code) : fallback;
+            return typeof code === 'string' && /^[a-z_]{3,45}$/.test(code) ? label(code) : fallback;
           }
 
           function migrations(data, paths) {
             if (!paths.length) return gap('no migration SQL');
+            if (data.failure?.phase === 'migration') {
+              const code = /^[0-9A-Z]{5}$/.test(data.failure.code) ? ' (SQLSTATE ' + data.failure.code + ')' : '';
+              return gap(label(data.failure.file) + ' failed' + code);
+            }
             if (data.status !== 'loaded' || data.exitCode !== 0 || data.loads !== true) return gap(reason(data, 'migration load failed'));
             const loaded = data.migrations?.length;
             if (!count(loaded) || loaded !== paths.length) return gap('not all migration files loaded');
@@ -137,7 +141,7 @@ jobs:
               if (c.verdict === 'proven_race' && data.exitCode === 1) {
                 result = broken(rows ? rows[1] + ' rows vs ' + rows[2] + ' serially' : 'concurrent result differs from serial orders');
               } else if (c.verdict === 'no_race_found' && count(c.interleavings) && c.interleavings > 0) {
-                const seen = c.interleavings + ' orders, no race observed';
+                const seen = c.interleavings + ' interleavings, no race observed';
                 result = c.exhaustive === true ? ok(seen) : gap(seen + ' (bounded)');
               }
               out.set(key, out.has(key) ? gap('multiple candidates with this name') : result);
@@ -156,7 +160,9 @@ jobs:
             const row = diff?.finalState?.find(r => r.added?.length || r.removed?.length);
             if (row) {
               const amount = row.added[0]?.amount;
-              return label(row.table) + ' +' + row.added.length + ' / -' + row.removed.length + ' rows'
+              const delta = row.added.length === 1 && !row.removed.length ? '1 extra row'
+                : row.added.length + ' added, ' + row.removed.length + ' removed';
+              return label(row.table) + ' · ' + delta
                 + (row.added.length === 1 && count(amount) && amount < 1e9 ? ', amount ' + amount : '');
             }
             const effect = Object.values(diff?.sideEffects ?? {}).find(e => count(e.baseline) && count(e.replayed));
@@ -164,6 +170,7 @@ jobs:
           }
           function stripe(data, hooks) {
             const out = new Map();
+            const partial = data.schemaStatus !== 'complete' || data.skippedStatements > 0;
             const reports = (data.handlers ?? []).filter(h => hooks.size === 0 || hooks.has(h.handler));
             for (const h of reports) {
               const prefix = 'Stripe · ' + (hooks.size === 1 ? '' : label(h.handler) + ' · ');
@@ -174,28 +181,35 @@ jobs:
                 const diff = h.breaks?.find(b => b.sequence === c.sequence);
                 let result = gap(reason(h, 'unclear sequence or failed control'));
                 if (h.control === 'OK' && c.verdict === 'BREAK' && diff && data.exitCode === 1) result = broken(replayDiff(diff));
-                if (h.control === 'OK' && c.verdict === 'OK' && [0, 1].includes(data.exitCode)) result = ok('no replay difference');
+                if (h.control === 'OK' && c.verdict === 'OK' && [0, 1].includes(data.exitCode)) result = partial ? gap('partial schema load') : ok('no replay difference');
                 out.set(key, result);
               }
             }
             if (!reports.length) out.set('Stripe replay', gap(reason(data, 'no matching handler')));
-            else if (data.schemaStatus !== 'complete' || data.skippedStatements) out.set('Stripe schema', gap('partial schema load'));
+            else if (partial && data.exitCode === 1) out.set('Stripe schema', gap('partial schema load'));
             return out;
           }
 
           function verify(data) {
-            if (data.verdict === 'MATCH' && data.exitCode === 0) return [ok('recipe ran'), ok('nothing differed')];
+            if (data.migrations?.base?.length || data.migrations?.head?.length) {
+              return [gap('recipe used partial migrations'), gap('recipe used partial migrations')];
+            }
+            if (data.verdict === 'MATCH' && data.exitCode === 0) {
+              return [ok('recipe ran'), ok(data.schema?.length ? 'matched on shared columns' : 'nothing differed')];
+            }
             const diff = data.firstDifference;
             if (data.verdict !== 'DIFFERENCE' || data.exitCode !== 1 || !diff) {
               const issue = gap(reason(data, 'recipe could not be compared'));
               return [issue, issue];
             }
+            if (!count(diff.step) && !diff.tables?.length) return [gap('missing step'), gap('missing step')];
             const table = diff.tables?.[0];
             const field = table?.fields?.[0];
             const describe = side => {
               if (!table) return 'response at step ' + diff.step;
               const value = table.values?.[field]?.[side];
-              const number = value?.length === 1 && /^-?\d{1,9}$/.test(value[0]) ? ' = ' + value[0] : '';
+              const number = /^(amount|price|total|balance|credits|seats|quantity|count|capacity|stock)$/i.test(field)
+                && value?.length === 1 && /^-?\d{1,9}$/.test(value[0]) ? ' = ' + value[0] : '';
               return label(table.table) + (field ? '.' + label(field) + number : '')
                 + (count(table.rows?.[side]) ? ' (' + table.rows[side] + ' rows)' : '');
             };
@@ -220,8 +234,8 @@ jobs:
             if (plan.race) merge(sides.map(sha => races(invoke(sha, 'check', '--race', '--race-budget', '45', '--race-top', '20'), plan.risks)));
             if (plan.spec) pair('Race spec', sides.map(sha => {
               const d = invoke(sha, 'race', '--spec', 'viberaven.race.json');
-              if (d.exitCode === 1 && d.broken > 0) return broken(d.broken + ' broken orders');
-              return d.complete && d.tested > 0 && d.exitCode === 0 ? ok(d.tested + ' orders held') : gap(reason(d, 'spec did not finish'));
+              if (d.exitCode === 1 && count(d.broken) && d.broken > 0) return broken(d.broken + ' broken orders');
+              return d.complete && count(d.tested) && d.tested > 0 && d.exitCode === 0 ? ok(d.tested + ' orders held') : gap(reason(d, 'spec did not finish'));
             }));
             if (plan.replay) merge(sides.map(sha => stripe(invoke(sha, 'check', '--replay'), plan.hooks)));
             for (const path of plan.recipes.slice(0, 3)) {
@@ -243,12 +257,17 @@ jobs:
               : incomplete ? 'Incomplete' : 'No break observed';
             const lines = ['### VibeRaven · ' + headline + (incomplete && headline !== 'Incomplete' ? ' · incomplete' : ''),
               '', '| Check | Base | Head |', '| --- | --- | --- |'];
-            for (const [name, a, b] of pairs.slice(0, 12)) {
+            const priority = ([, a, b]) => b.state === 'broken' ? 0 : a.state === 'broken' || b.state === 'diff' ? 1 : 2;
+            const visible = short ? [...pairs].sort((a, b) => priority(a) - priority(b)).slice(0, 12) : pairs;
+            for (const [name, a, b] of visible) {
               const tag = a.state === 'broken' && b.state === 'ok' ? '**Fixed** · ' : b.state === 'broken' ? '**Break** · ' : '';
               lines.push('| ' + name + ' | ' + a.text + ' | ' + tag + b.text + ' |');
             }
             if (short) lines.push('', (pairs.length - 12) + ' more results omitted.');
-            lines.push('', 'Local simulation only. Race compares concurrent and serial orders. Stripe compares replay with one delivery.');
+            const notes = ['Local simulation only.'];
+            if (pairs.some(([key]) => key.startsWith('Race ·'))) notes.push('Race compares concurrent and serial orders.');
+            if (pairs.some(([key]) => key.startsWith('Stripe ·'))) notes.push('Stripe compares replay with one delivery.');
+            lines.push('', notes.join(' '));
             return lines.join('\n');
           }
 
@@ -257,8 +276,8 @@ jobs:
             const trees = [files(BASE), files(HEAD)];
             const scope = plan(changed, [...new Set(trees.flat())], file => {
               try {
-                const patch = git('--literal-pathspecs', 'diff', '-U0', '--no-renames', BASE, HEAD, '--', file);
-                return patch.split('\n').filter(l => /^[+-][^+-]/.test(l)).join('\n');
+                const patch = git('--literal-pathspecs', 'diff', '-U4', '--no-renames', BASE, HEAD, '--', file);
+                return patch;
               } catch { return null; }
             });
             if (scope.load) execFileSync('docker', ['build', '--quiet', '-t', 'vr-compare', '-'], { input: image, timeout: 240000 });
